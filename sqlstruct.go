@@ -246,7 +246,7 @@ func doScan(dest interface{}, rows Rows, alias string) error {
 
 	for _, name := range cols {
 		if len(alias) > 0 {
-			name = strings.Replace(name, alias+"_", "", 1)
+			name = strings.TrimPrefix(name, alias+"_")
 		}
 		idx, ok := fieldInfo[strings.ToLower(name)]
 		var v interface{}
