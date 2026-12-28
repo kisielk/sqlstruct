@@ -234,3 +234,20 @@ func TestToSnakeCase(t *testing.T) {
 		t.Errorf("expected first_name got %q", s)
 	}
 }
+
+func TestScanAliasedOnlyStripsPrefix(t *testing.T) {
+	rows := testRows{}
+	rows.addValue("r_name", "example")
+	rows.addValue("order_id", "42")
+
+	var dest struct {
+		Name    string
+		OrderID string `sql:"order_id"`
+	}
+	if err := ScanAliased(&dest, rows, "r"); err != nil {
+		t.Fatal(err)
+	}
+	if dest.Name != "example" || dest.OrderID != "42" {
+		t.Errorf("unexpected result: %+v", dest)
+	}
+}
