@@ -11,9 +11,6 @@ also specify a matching column with "sql" tag, if it's different from field
 name.  Unexported fields or fields marked with `sql:"-"` are ignored, just like
 with "encoding/json" package.
 
-The fields of embedded structs are treated as if they were part of the outer struct,
-except for time.Time and types implementing sql.Scanner, which map to a single column.
-
 For example:
 
     type T struct {
@@ -32,6 +29,23 @@ For example:
     }
 
     err = rows.Err() // get any errors encountered during iteration
+
+The fields of embedded structs are treated as if they were part of the outer struct,
+except for time.Time and types implementing sql.Scanner, which map to a single column. For
+example:
+
+    type Audit struct {
+        CreatedBy string `sql:"created_by"`
+        UpdatedBy string `sql:"updated_by"`
+    }
+
+    type Post struct {
+        Id int `sql:"id"`
+        Audit
+        sql.NullString `sql:"subtitle"`
+    }
+
+    sqlstruct.Columns(Post{}) // "created_by, id, subtitle, updated_by"
 
 Aliased tables in a SQL statement may be scanned into a specific structure identified
 by the same alias, using the ColumnsAliased and ScanAliased functions:
