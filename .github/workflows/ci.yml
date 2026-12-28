@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (Go ${{ matrix.go }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Go supports its two most recent major releases. These aliases always
+        # resolve to them, so the matrix doesn't need updating for new releases.
+        go: [stable, oldstable]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ matrix.go }}
+          check-latest: true
+          cache: false # no dependencies to cache
+      - run: go version
+      - run: go vet ./...
+      - run: go test -race ./...
+
+  # Single check for branch protection to require, independent of the matrix.
+  ci-ok:
+    name: CI OK
+    if: always()
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all test jobs to have succeeded
+        env:
+          RESULT: ${{ needs.test.result }}
+        run: test "$RESULT" = success
