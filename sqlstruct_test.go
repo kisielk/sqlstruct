@@ -9,7 +9,9 @@ import (
 	"errors"
 	"io"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 )
 
 type EmbeddedType struct {
@@ -249,5 +251,163 @@ func TestScanAliasedOnlyStripsPrefix(t *testing.T) {
 	}
 	if dest.Name != "example" || dest.OrderID != "42" {
 		t.Errorf("unexpected result: %+v", dest)
+	}
+}
+
+// valueRows is a single row result that assigns values like sql.Rows would for
+// destinations that are either a sql.Scanner or have the same type as the value.
+type valueRows struct {
+	columns []string
+	values  []interface{}
+}
+
+func (r valueRows) Columns() ([]string, error) { return r.columns, nil }
+
+func (r valueRows) Scan(dest ...interface{}) error {
+	for i, d := range dest {
+		if s, ok := d.(sql.Scanner); ok {
+			if err := s.Scan(r.values[i]); err != nil {
+				return err
+			}
+			continue
+		}
+		reflect.ValueOf(d).Elem().Set(reflect.ValueOf(r.values[i]))
+	}
+	return nil
+}
+
+func TestScanNameMapperCase(t *testing.T) {
+	defer func(m func(string) string) { NameMapper = m }(NameMapper)
+
+	// Field info is cached per type, so every case needs a type of its own.
+	type upper struct{ UserID string }
+	type identity struct{ UserID string }
+	type identityFolded struct{ UserID string }
+	type snake struct{ UserID string }
+	type lower struct{ UserID string }
+
+	tests := []struct {
+		name   string
+		mapper func(string) string
+		dest   interface{}
+		column string
+	}{
+		{"upper", strings.ToUpper, &upper{}, "USERID"},
+		{"identity", func(s string) string { return s }, &identity{}, "UserID"},
+		{"identity, other case", func(s string) string { return s }, &identityFolded{}, "userid"},
+		{"snake case, upper column", ToSnakeCase, &snake{}, "USER_ID"},
+		{"default, upper column", strings.ToLower, &lower{}, "USERID"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			NameMapper = tt.mapper
+			rows := valueRows{[]string{tt.column}, []interface{}{"x"}}
+			if err := Scan(tt.dest, rows); err != nil {
+				t.Fatal(err)
+			}
+			if got := reflect.ValueOf(tt.dest).Elem().Field(0).String(); got != "x" {
+				t.Errorf("column %q was not scanned: got %q", tt.column, got)
+			}
+		})
+	}
+}
+
+func TestScanPrefersExactCase(t *testing.T) {
+	defer func(m func(string) string) { NameMapper = m }(NameMapper)
+	NameMapper = func(s string) string { return s }
+
+	var dest struct {
+		Lower string `sql:"name"`
+		Upper string `sql:"NAME"`
+	}
+	rows := valueRows{[]string{"NAME", "name"}, []interface{}{"upper", "lower"}}
+	if err := Scan(&dest, rows); err != nil {
+		t.Fatal(err)
+	}
+	if dest.Lower != "lower" || dest.Upper != "upper" {
+		t.Errorf("unexpected result: %+v", dest)
+	}
+}
+
+func TestEmbeddedValueTypes(t *testing.T) {
+	type dest struct {
+		ID string
+		time.Time
+		sql.NullString `sql:"note"`
+	}
+
+	if got, want := Columns(dest{}), "id, note, time"; got != want {
+		t.Errorf("Columns: expected %q got %q", want, got)
+	}
+
+	now := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	var d dest
+	rows := valueRows{[]string{"id", "time", "note"}, []interface{}{"1", now, "hi"}}
+	if err := Scan(&d, rows); err != nil {
+		t.Fatal(err)
+	}
+	want := dest{"1", now, sql.NullString{String: "hi", Valid: true}}
+	if d != want {
+		t.Errorf("expected %+v got %+v", want, d)
+	}
+}
+
+type Inner struct{ Name string }
+
+type Middle struct{ Inner }
+
+func TestOuterFieldShadowsEmbedded(t *testing.T) {
+	type before struct {
+		Name string
+		Inner
+	}
+	type after struct {
+		Inner
+		Name string
+	}
+	type deep struct {
+		Inner
+		Middle
+	}
+	rows := valueRows{[]string{"name"}, []interface{}{"x"}}
+
+	var b before
+	if err := Scan(&b, rows); err != nil {
+		t.Fatal(err)
+	}
+	if b.Name != "x" || b.Inner.Name != "" {
+		t.Errorf("outer field declared first: got %+v", b)
+	}
+
+	var a after
+	if err := Scan(&a, rows); err != nil {
+		t.Fatal(err)
+	}
+	if a.Name != "x" || a.Inner.Name != "" {
+		t.Errorf("outer field declared last: got %+v", a)
+	}
+
+	var d deep
+	if err := Scan(&d, rows); err != nil {
+		t.Fatal(err)
+	}
+	if d.Inner.Name != "x" || d.Middle.Name != "" {
+		t.Errorf("shallower embedded field: got %+v", d)
+	}
+}
+
+func TestTagNameChange(t *testing.T) {
+	defer func(n string) { TagName = n }(TagName)
+
+	type dest struct {
+		A string `sql:"a_sql" db:"a_db"`
+	}
+	for _, tt := range []struct{ tag, want string }{
+		{"sql", "a_sql"}, {"db", "a_db"}, {"sql", "a_sql"},
+	} {
+		TagName = tt.tag
+		if got := Columns(dest{}); got != tt.want {
+			t.Errorf("TagName %q: expected %q got %q", tt.tag, tt.want, got)
+		}
 	}
 }
