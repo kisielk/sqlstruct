@@ -30,6 +30,23 @@ For example:
 
     err = rows.Err() // get any errors encountered during iteration
 
+The fields of embedded structs are treated as if they were part of the outer struct,
+except for time.Time and types implementing sql.Scanner, which map to a single column. For
+example:
+
+    type Audit struct {
+        CreatedBy string `sql:"created_by"`
+        UpdatedBy string `sql:"updated_by"`
+    }
+
+    type Post struct {
+        Id int `sql:"id"`
+        Audit
+        sql.NullString `sql:"subtitle"`
+    }
+
+    sqlstruct.Columns(Post{}) // "created_by, id, subtitle, updated_by"
+
 Aliased tables in a SQL statement may be scanned into a specific structure identified
 by the same alias, using the ColumnsAliased and ScanAliased functions:
 
@@ -83,11 +100,13 @@ package sqlstruct
 
 import (
 	"bytes"
+	"database/sql"
 	"fmt"
 	"reflect"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 // NameMapper is the function used to convert struct fields which do not have sql tags
@@ -99,20 +118,66 @@ import (
 //		sqlstruct.NameMapper = sqlstruct.ToSnakeCase
 //
 // Alternatively for a custom mapping, any func(string) string can be used instead.
+//
+// The mapping of a struct type is cached the first time it is used, so NameMapper should
+// be set before calling any other functions in this package.
 var NameMapper func(string) string = strings.ToLower
 
 // A cache of fieldInfos to save reflecting every time. Inspried by encoding/xml
-var finfos map[reflect.Type]fieldInfo
+var finfos map[finfoKey]fieldInfo
 var finfoLock sync.RWMutex
 
 // TagName is the name of the tag to use on struct fields
 var TagName = "sql"
 
-// fieldInfo is a mapping of field tag values to their indices
-type fieldInfo map[string][]int
+// finfoKey identifies a cached fieldInfo. The tag name is included because the same type
+// maps to different columns depending on the value of TagName.
+type finfoKey struct {
+	typ     reflect.Type
+	tagName string
+}
+
+// fieldInfo describes how columns map to the fields of a struct
+type fieldInfo struct {
+	// indices maps column names to field indices
+	indices map[string][]int
+	// lower is the same as indices but with lower case column names
+	lower map[string][]int
+}
+
+// lookup returns the index of the field for the named column. An exact match is preferred,
+// otherwise case is ignored since databases differ in the case of the names they return.
+func (fi fieldInfo) lookup(column string) ([]int, bool) {
+	if idx, ok := fi.indices[column]; ok {
+		return idx, true
+	}
+	idx, ok := fi.lower[strings.ToLower(column)]
+	return idx, ok
+}
+
+// names returns the sorted column names
+func (fi fieldInfo) names() []string {
+	names := make([]string, 0, len(fi.indices))
+	for name := range fi.indices {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
 
 func init() {
-	finfos = make(map[reflect.Type]fieldInfo)
+	finfos = make(map[finfoKey]fieldInfo)
+}
+
+var (
+	scannerType = reflect.TypeOf((*sql.Scanner)(nil)).Elem()
+	timeType    = reflect.TypeOf(time.Time{})
+)
+
+// isValueType reports whether typ is a struct which holds the value of a single column,
+// such as time.Time or sql.NullString, rather than a collection of fields.
+func isValueType(typ reflect.Type) bool {
+	return typ == timeType || reflect.PtrTo(typ).Implements(scannerType)
 }
 
 // Rows defines the interface of types that are scannable with the Scan function.
@@ -129,20 +194,30 @@ func (*discardColumn) Scan(interface{}) error { return nil }
 
 // getFieldInfo creates a fieldInfo for the provided type. Fields that are not tagged
 // with the "sql" tag and unexported fields are not included.
+//
+// If multiple fields map to the same column the least nested one is used, like when
+// selecting fields in Go. Among equally nested fields the last one is used.
 func getFieldInfo(typ reflect.Type) fieldInfo {
+	key := finfoKey{typ, TagName}
+
 	finfoLock.RLock()
-	finfo, ok := finfos[typ]
+	finfo, ok := finfos[key]
 	finfoLock.RUnlock()
 	if ok {
 		return finfo
 	}
 
-	finfo = make(fieldInfo)
+	indices := make(map[string][]int)
+	add := func(name string, idx []int) {
+		if prev, ok := indices[name]; !ok || len(idx) <= len(prev) {
+			indices[name] = idx
+		}
+	}
 
 	n := typ.NumField()
 	for i := 0; i < n; i++ {
 		f := typ.Field(i)
-		tag := f.Tag.Get(TagName)
+		tag := f.Tag.Get(key.tagName)
 
 		// Skip unexported fields or fields marked with "-"
 		if f.PkgPath != "" || tag == "-" {
@@ -150,9 +225,9 @@ func getFieldInfo(typ reflect.Type) fieldInfo {
 		}
 
 		// Handle embedded structs
-		if f.Anonymous && f.Type.Kind() == reflect.Struct {
-			for k, v := range getFieldInfo(f.Type) {
-				finfo[k] = append([]int{i}, v...)
+		if f.Anonymous && f.Type.Kind() == reflect.Struct && !isValueType(f.Type) {
+			for k, v := range getFieldInfo(f.Type).indices {
+				add(k, append([]int{i}, v...))
 			}
 			continue
 		}
@@ -163,11 +238,18 @@ func getFieldInfo(typ reflect.Type) fieldInfo {
 		}
 		tag = NameMapper(tag)
 
-		finfo[tag] = []int{i}
+		add(tag, []int{i})
+	}
+
+	finfo = fieldInfo{indices: indices, lower: make(map[string][]int, len(indices))}
+	// If names differ only by case the last one wins, which is the most lower case one
+	// since upper case letters sort first.
+	for _, name := range finfo.names() {
+		finfo.lower[strings.ToLower(name)] = indices[name]
 	}
 
 	finfoLock.Lock()
-	finfos[typ] = finfo
+	finfos[key] = finfo
 	finfoLock.Unlock()
 
 	return finfo
@@ -215,16 +297,7 @@ func ColumnsAliased(s interface{}, alias string) string {
 }
 
 func cols(s interface{}) []string {
-	v := reflect.ValueOf(s)
-	fields := getFieldInfo(v.Type())
-
-	names := make([]string, 0, len(fields))
-	for f := range fields {
-		names = append(names, f)
-	}
-
-	sort.Strings(names)
-	return names
+	return getFieldInfo(reflect.TypeOf(s)).names()
 }
 
 func doScan(dest interface{}, rows Rows, alias string) error {
@@ -248,7 +321,7 @@ func doScan(dest interface{}, rows Rows, alias string) error {
 		if len(alias) > 0 {
 			name = strings.TrimPrefix(name, alias+"_")
 		}
-		idx, ok := fieldInfo[strings.ToLower(name)]
+		idx, ok := fieldInfo.lookup(name)
 		var v interface{}
 		if !ok {
 			// There is no field mapped to this column so we discard it
