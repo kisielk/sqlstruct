@@ -267,9 +267,10 @@ func Scan(dest interface{}, rows Rows) error {
 // prefixed by the given alias.
 //
 // For example, if scanning to a field named "name" with an alias of "user" it will
-// expect to find the result in a column named "user_name".
+// expect to find the result in a column named "user_name". The case of the prefix is
+// ignored, and so are any columns without it.
 //
-// See ColumnAliased for a convenient way to generate these queries.
+// See ColumnsAliased for a convenient way to generate these queries.
 func ScanAliased(dest interface{}, rows Rows, alias string) error {
 	return doScan(dest, rows, alias)
 }
@@ -318,10 +319,11 @@ func doScan(dest interface{}, rows Rows, alias string) error {
 	}
 
 	for _, name := range cols {
-		if len(alias) > 0 {
-			name = strings.TrimPrefix(name, alias+"_")
+		var idx []int
+		name, ok := trimAlias(name, alias)
+		if ok {
+			idx, ok = fieldInfo.lookup(name)
 		}
-		idx, ok := fieldInfo.lookup(name)
 		var v interface{}
 		if !ok {
 			// There is no field mapped to this column so we discard it
@@ -333,6 +335,20 @@ func doScan(dest interface{}, rows Rows, alias string) error {
 	}
 
 	return rows.Scan(values...)
+}
+
+// trimAlias removes the prefix for the given alias from a column name, ignoring case since
+// some databases return upper case names. It returns false if the column doesn't have the
+// prefix, meaning that it doesn't belong to the alias.
+func trimAlias(column, alias string) (string, bool) {
+	if alias == "" {
+		return column, true
+	}
+	n := len(alias) + len("_")
+	if len(column) < n || !strings.EqualFold(column[:n], alias+"_") {
+		return "", false
+	}
+	return column[n:], true
 }
 
 // ToSnakeCase converts a string to snake case, words separated with underscores.

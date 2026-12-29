@@ -240,16 +240,18 @@ func TestToSnakeCase(t *testing.T) {
 func TestScanAliasedOnlyStripsPrefix(t *testing.T) {
 	rows := testRows{}
 	rows.addValue("r_name", "example")
-	rows.addValue("order_id", "42")
+	rows.addValue("r_order_id", "42")
+	rows.addValue("order_id", "other") // Contains "r_" but not as a prefix
 
 	var dest struct {
 		Name    string
 		OrderID string `sql:"order_id"`
+		Mangled string `sql:"ordeid"` // "order_id" with "r_" removed
 	}
 	if err := ScanAliased(&dest, rows, "r"); err != nil {
 		t.Fatal(err)
 	}
-	if dest.Name != "example" || dest.OrderID != "42" {
+	if dest.Name != "example" || dest.OrderID != "42" || dest.Mangled != "" {
 		t.Errorf("unexpected result: %+v", dest)
 	}
 }
@@ -409,5 +411,45 @@ func TestTagNameChange(t *testing.T) {
 		if got := Columns(dest{}); got != tt.want {
 			t.Errorf("TagName %q: expected %q got %q", tt.tag, tt.want, got)
 		}
+	}
+}
+
+func TestScanAliasedPrefix(t *testing.T) {
+	type dest struct {
+		Name string `sql:"name"`
+	}
+	tests := []struct {
+		name    string
+		alias   string
+		columns []string
+		want    string
+	}{
+		{"same case", "u", []string{"u_name"}, "0"},
+		{"upper case column", "u", []string{"U_NAME"}, "0"},
+		{"upper case alias", "U", []string{"u_name"}, "0"},
+		{"no prefix", "u", []string{"name"}, ""},
+		{"no prefix after match", "u", []string{"u_name", "name"}, "0"},
+		{"no prefix before match", "u", []string{"name", "u_name"}, "1"},
+		{"other prefix", "u", []string{"a_name", "u_name"}, "1"},
+		{"column shorter than prefix", "user", []string{"id", "user_name"}, "1"},
+		{"column equal to prefix", "u", []string{"u_", "u_name"}, "1"},
+		{"empty alias", "", []string{"name"}, "0"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// The value of each column is its position
+			var rows valueRows
+			for i, c := range tt.columns {
+				rows.columns = append(rows.columns, c)
+				rows.values = append(rows.values, string(rune('0'+i)))
+			}
+			var d dest
+			if err := ScanAliased(&d, rows, tt.alias); err != nil {
+				t.Fatal(err)
+			}
+			if d.Name != tt.want {
+				t.Errorf("columns %q with alias %q: expected %q got %q", tt.columns, tt.alias, tt.want, d.Name)
+			}
+		})
 	}
 }
