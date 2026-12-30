@@ -411,3 +411,24 @@ func TestTagNameChange(t *testing.T) {
 		}
 	}
 }
+
+type testTypeEmbeddedPtr struct {
+	FieldA string `sql:"field_a"`
+	*EmbeddedType
+}
+
+func TestEmbeddedPointerStruct(t *testing.T) {
+	if c, e := Columns(testTypeEmbeddedPtr{}), "field_a, field_e"; c != e {
+		t.Errorf("expected %q got %q", e, c)
+	}
+	rows := testRows{}
+	rows.addValue("field_a", "a")
+	rows.addValue("field_e", "e")
+	var r testTypeEmbeddedPtr
+	if err := Scan(&r, rows); err != nil {
+		t.Errorf("unexpected error: %s", err)
+	}
+	if r.FieldA != "a" || r.EmbeddedType == nil || r.FieldE != "e" {
+		t.Errorf("unexpected result %+v", r)
+	}
+}

@@ -224,9 +224,13 @@ func getFieldInfo(typ reflect.Type) fieldInfo {
 			continue
 		}
 
-		// Handle embedded structs
-		if f.Anonymous && f.Type.Kind() == reflect.Struct && !isValueType(f.Type) {
-			for k, v := range getFieldInfo(f.Type).indices {
+		// Handle embedded structs, including pointers to structs
+		embedded := f.Type
+		if embedded.Kind() == reflect.Ptr {
+			embedded = embedded.Elem()
+		}
+		if f.Anonymous && embedded.Kind() == reflect.Struct && !isValueType(embedded) {
+			for k, v := range getFieldInfo(embedded).indices {
 				add(k, append([]int{i}, v...))
 			}
 			continue
@@ -300,6 +304,21 @@ func cols(s interface{}) []string {
 	return getFieldInfo(reflect.TypeOf(s)).names()
 }
 
+// fieldByIndex is like reflect.Value.FieldByIndex, except that nil embedded
+// pointers along the path are allocated so their fields can be scanned into.
+func fieldByIndex(v reflect.Value, idx []int) reflect.Value {
+	for _, i := range idx {
+		if v.Kind() == reflect.Ptr {
+			if v.IsNil() {
+				v.Set(reflect.New(v.Type().Elem()))
+			}
+			v = v.Elem()
+		}
+		v = v.Field(i)
+	}
+	return v
+}
+
 func doScan(dest interface{}, rows Rows, alias string) error {
 	destv := reflect.ValueOf(dest)
 	typ := destv.Type()
@@ -327,7 +346,7 @@ func doScan(dest interface{}, rows Rows, alias string) error {
 			// There is no field mapped to this column so we discard it
 			v = &discardColumn{}
 		} else {
-			v = elem.FieldByIndex(idx).Addr().Interface()
+			v = fieldByIndex(elem, idx).Addr().Interface()
 		}
 		values = append(values, v)
 	}
